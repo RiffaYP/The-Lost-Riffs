@@ -1,0 +1,70 @@
+@import 'tailwindcss';
+
+/* ==========================================================================
+   The Lost Riffs — global styles
+   The canvas fills the viewport; all overlays are absolutely positioned on top.
+   Tailwind utility classes handle the overlay styling; this file only holds the
+   base/global rules that utilities can't express cleanly.
+
+   UI layers (kept non-overlapping — see createInventoryUI / createInteractionUI
+   / createTimerUI in main.js for the exact Tailwind classes):
+     top-left ......... debug HUD (speed / grounded)
+     top-centre ....... countdown timer
+     top-right ........ controls hint, then pickup notifications beneath it
+     below centre ..... "Press E to interact" prompt
+     bottom-centre .... NPC dialogue (subtitle style), then Gear Found counter
+   ========================================================================== */
+
+@layer base {
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: #2b3050;
+    color: #f3f4f6;
+    font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+  }
+
+  #app {
+    position: fixed;
+    inset: 0;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  /* The Three.js renderer appends its <canvas> to #app. */
+  #app canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+}
+
+@layer components {
+  /* Shared "glass panel" look used by the HUD, controls hint and inventory. */
+  .panel {
+    @apply pointer-events-none select-none rounded-lg border border-white/10
+      bg-slate-950/65 backdrop-blur-md;
+  }
+}
+
+/* Toast notification animation: fade in, hold, fade out. */
+@keyframes toast-in-out {
+  0% {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  15% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  85% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  100% {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+}
