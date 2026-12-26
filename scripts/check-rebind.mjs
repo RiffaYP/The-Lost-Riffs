@@ -37,6 +37,7 @@ const {
   collectBoneMap,
   findRestBone,
   createPlayerRoot,
+  sanitizePlayerMesh,
 } = await import('../src/player.js')
 
 const assert = (cond, msg) => {
@@ -136,6 +137,13 @@ for (const [key, file] of CLIPS) {
   const tgtRoot = parseFbx('male_character_rigged.fbx')
   tgtRoot.scale.setScalar(0.01)
   tgtRoot.updateMatrixWorld(true)
+  const sanitizeStats = sanitizePlayerMesh(tgtRoot)
+  if (sanitizeStats.totalTriangles > 0) {
+    assert(
+      sanitizeStats.cutTriangles / sanitizeStats.totalTriangles < 0.03,
+      `[${key}] sanitizePlayerMesh cut too many triangles: ${sanitizeStats.cutTriangles}/${sanitizeStats.totalTriangles}`,
+    )
+  }
   const tgtBones = collectBoneMap(tgtRoot)
 
   const retargeted = retargetClipWorld(
@@ -239,6 +247,77 @@ for (const [key, file] of CLIPS) {
 
   assert(maxArmErr < 15, `[${key}] arm angular error too high: ${maxArmErr.toFixed(1)}deg`)
   assert(maxLegErr < 35, `[${key}] leg angular error too high: ${maxLegErr.toFixed(1)}deg`)
+
+  // 5. Verify posed mesh edge stretch stays bounded on idle and jump.
+  if (key === 'idle' || key === 'jump') {
+    let skinnedMesh = null
+    tgtRoot.traverse((o) => {
+      if (!skinnedMesh && o.isSkinnedMesh) skinnedMesh = o
+    })
+    assert(!!skinnedMesh, `[${key}] missing SkinnedMesh for stretch check`)
+
+    const geo = skinnedMesh.geometry
+    const pos = geo.attributes.position
+    const idx = geo.index
+    assert(!!idx, `[${key}] expected indexed geometry after sanitizePlayerMesh`)
+
+    // Capture rest positions once from a fresh un-animated clone.
+    const restRoot = parseFbx('male_character_rigged.fbx')
+    restRoot.scale.setScalar(0.01)
+    restRoot.updateMatrixWorld(true)
+    let restMesh = null
+    restRoot.traverse((o) => {
+      if (!restMesh && o.isSkinnedMesh) restMesh = o
+    })
+    const restVerts = new Array(pos.count)
+    const tmpV = new THREE.Vector3()
+    for (let i = 0; i < pos.count; i++) {
+      restVerts[i] = new THREE.Vector3()
+        .fromBufferAttribute(pos, i)
+        .applyMatrix4(restMesh.matrixWorld)
+    }
+
+    const sampleFracs = key === 'idle' ? [0, 0.5] : [0.25, 0.4, 0.55, 0.75]
+    let maxStretch = 0
+    for (const frac of sampleFracs) {
+      tgtMixer.setTime(srcClip.duration * frac)
+      tgtRoot.updateMatrixWorld(true)
+      skinnedMesh.skeleton.update()
+
+      const posedVerts = new Array(pos.count)
+      for (let i = 0; i < pos.count; i++) {
+        tmpV.fromBufferAttribute(pos, i)
+        skinnedMesh.applyBoneTransform(i, tmpV)
+        tmpV.applyMatrix4(skinnedMesh.matrixWorld)
+        posedVerts[i] = tmpV.clone()
+      }
+
+      const triCount = idx.count / 3
+      for (let t = 0; t < triCount; t++) {
+        const a = idx.getX(t * 3)
+        const b = idx.getX(t * 3 + 1)
+        const c = idx.getX(t * 3 + 2)
+        const pairs = [[a, b], [b, c], [c, a]]
+        for (let p = 0; p < 3; p++) {
+          const u = pairs[p][0]
+          const w = pairs[p][1]
+          const rLen = restVerts[u].distanceTo(restVerts[w])
+          if (rLen < 1e-4) continue
+          const diff = posedVerts[u].distanceTo(posedVerts[w]) - rLen
+          if (diff > maxStretch) maxStretch = diff
+        }
+      }
+    }
+
+    console.log(
+      `  mesh check [${key}]: cut=${sanitizeStats.cutTriangles}/${sanitizeStats.totalTriangles} tris (${((sanitizeStats.cutTriangles / sanitizeStats.totalTriangles) * 100).toFixed(2)}%) cleanedVerts=${sanitizeStats.cleanedVerts} maxStretch=+${maxStretch.toFixed(3)}m`,
+    )
+    const limit = key === 'idle' ? 0.08 : 0.25
+    assert(
+      maxStretch < limit,
+      `[${key}] mesh edge stretch too large: +${maxStretch.toFixed(3)}m (limit ${limit}m)`,
+    )
+  }
 }
 
 console.log('PASS: all 4 clips retargeted accurately onto male_character_rigged.fbx.')

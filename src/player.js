@@ -888,6 +888,254 @@ export function retargetClipWorld(sourceClip, name, src, tgt, options = {}) {
   return new THREE.AnimationClip(name, sourceClip.duration, tracks)
 }
 
+/**
+ * Smoothstep helper clamped to [0, 1].
+ */
+function smoothstep(edge0, edge1, x) {
+  if (edge1 === edge0) return x >= edge0 ? 1 : 0
+  const t = THREE.MathUtils.clamp((x - edge0) / (edge1 - edge0), 0, 1)
+  return t * t * (3 - 2 * t)
+}
+
+/**
+ * Classifies a player bone into a coarse anatomical group used to sanitize
+ * Tripo auto-rigged skin weights and welded bridge triangles.
+ */
+function classifyBoneGroup(boneName) {
+  if (boneName.startsWith('LeftForeArm') || boneName.startsWith('LeftHand')) {
+    return 'L_LOWER_ARM'
+  }
+  if (boneName.startsWith('RightForeArm') || boneName.startsWith('RightHand')) {
+    return 'R_LOWER_ARM'
+  }
+  if (boneName === 'LeftArm' || boneName === 'LeftShoulder') return 'L_UPPER_ARM'
+  if (boneName === 'RightArm' || boneName === 'RightShoulder') return 'R_UPPER_ARM'
+  if (boneName.startsWith('Left')) return 'L_LEG'
+  if (boneName.startsWith('Right')) return 'R_LEG'
+  return 'TORSO'
+}
+
+const ALLOWED_BONE_GROUPS = {
+  L_LOWER_ARM: new Set(['L_LOWER_ARM', 'L_UPPER_ARM']),
+  R_LOWER_ARM: new Set(['R_LOWER_ARM', 'R_UPPER_ARM']),
+  L_UPPER_ARM: new Set(['L_UPPER_ARM', 'L_LOWER_ARM', 'TORSO']),
+  R_UPPER_ARM: new Set(['R_UPPER_ARM', 'R_LOWER_ARM', 'TORSO']),
+  L_LEG: new Set(['L_LEG', 'TORSO']),
+  R_LEG: new Set(['R_LEG', 'TORSO']),
+  TORSO: new Set(['TORSO', 'L_UPPER_ARM', 'R_UPPER_ARM', 'L_LEG', 'R_LEG']),
+}
+
+function isArmGroup(g) {
+  return (
+    g === 'L_UPPER_ARM' ||
+    g === 'R_UPPER_ARM' ||
+    g === 'L_LOWER_ARM' ||
+    g === 'R_LOWER_ARM'
+  )
+}
+
+/**
+ * Cleans up contaminated cross-limb skin weights and fused bridge triangles
+ * left by A-pose auto-rigging (e.g. hands/sleeves welded to thighs/ribcage).
+ * Must be called AFTER scaling `model` and updating its world matrices.
+ *
+ * Returns summary stats `{ cleanedVerts, cutTriangles, totalTriangles }`.
+ */
+export function sanitizePlayerMesh(model) {
+  model.updateMatrixWorld(true)
+
+  let cleanedVerts = 0
+  let cutTriangles = 0
+  let totalTriangles = 0
+
+  model.traverse((child) => {
+    if (!child.isSkinnedMesh) return
+    const geo = child.geometry
+    const pos = geo?.attributes?.position
+    const si = geo?.attributes?.skinIndex
+    const sw = geo?.attributes?.skinWeight
+    const bones = child.skeleton?.bones
+    if (!pos || !si || !sw || !bones?.length) return
+
+    const boneIndexByName = new Map()
+    const boneGroupByIdx = bones.map((b, idx) => {
+      boneIndexByName.set(b.name, idx)
+      return classifyBoneGroup(b.name)
+    })
+
+    const hipsIdx = boneIndexByName.get('Hips')
+    const spineIdx = boneIndexByName.get('Spine')
+    const chestIdx = boneIndexByName.get('Chest')
+    if (hipsIdx === undefined || spineIdx === undefined || chestIdx === undefined) {
+      return
+    }
+
+    const tmp = new THREE.Vector3()
+    const hipsY = worldPos(bones[hipsIdx], tmp).y
+    const spineY = worldPos(bones[spineIdx], tmp).y
+
+    const lArmIdx = boneIndexByName.get('LeftArm')
+    const rArmIdx = boneIndexByName.get('RightArm')
+    let armY = spineY + 0.29
+    let armX = 0.195
+    if (lArmIdx !== undefined && rArmIdx !== undefined) {
+      const lp = worldPos(bones[lArmIdx], new THREE.Vector3())
+      const rp = worldPos(bones[rArmIdx], new THREE.Vector3())
+      armY = (lp.y + rp.y) * 0.5
+      armX = (Math.abs(lp.x) + Math.abs(rp.x)) * 0.5
+    }
+
+    const legFadeStart = hipsY - 0.045
+    const legFadeEnd = spineY - 0.055
+    const armFadeStartY = spineY + 0.085
+    const armFadeEndY = armY - 0.065
+    const armFadeStartX = armX - 0.035
+    const armFadeEndX = armX + 0.045
+    const armpitCutY = armY - 0.145
+    const chestThresholdY = spineY + 0.10
+
+    const restPosX = new Float32Array(pos.count)
+    const restPosY = new Float32Array(pos.count)
+    const domGroup = new Array(pos.count)
+
+    for (let i = 0; i < pos.count; i++) {
+      tmp.fromBufferAttribute(pos, i).applyMatrix4(child.matrixWorld)
+      const ax = Math.abs(tmp.x)
+      const y = tmp.y
+      restPosX[i] = tmp.x
+      restPosY[i] = y
+
+      const wMap = new Map()
+      for (let k = 0; k < 4; k++) {
+        const w = sw.getComponent(i, k)
+        if (w <= 0) continue
+        const bi = si.getComponent(i, k)
+        wMap.set(bi, (wMap.get(bi) || 0) + w)
+      }
+
+      const groupTotals = new Map()
+      for (const [bi, w] of wMap) {
+        const g = boneGroupByIdx[bi] ?? 'TORSO'
+        groupTotals.set(g, (groupTotals.get(g) || 0) + w)
+      }
+
+      let bestG = 'TORSO'
+      let bestW = -1
+      for (const [g, w] of groupTotals) {
+        if (w > bestW) {
+          bestW = w
+          bestG = g
+        }
+      }
+      domGroup[i] = bestG
+
+      const allow = ALLOWED_BONE_GROUPS[bestG]
+      let modified = false
+
+      for (const [bi] of [...wMap.entries()]) {
+        const g = boneGroupByIdx[bi] ?? 'TORSO'
+        if (!allow.has(g)) {
+          wMap.delete(bi)
+          modified = true
+        }
+      }
+
+      const legKeep = 1 - smoothstep(legFadeStart, legFadeEnd, y)
+      const armKeep = Math.max(
+        smoothstep(armFadeStartY, armFadeEndY, y),
+        smoothstep(armFadeStartX, armFadeEndX, ax),
+      )
+
+      for (const [bi, w] of [...wMap.entries()]) {
+        const g = boneGroupByIdx[bi] ?? 'TORSO'
+        if ((g === 'L_LEG' || g === 'R_LEG') && legKeep < 1) {
+          const moved = w * (1 - legKeep)
+          wMap.set(bi, w * legKeep)
+          wMap.set(hipsIdx, (wMap.get(hipsIdx) || 0) + moved)
+          modified = true
+        }
+        if ((g === 'L_UPPER_ARM' || g === 'R_UPPER_ARM') && bestG === 'TORSO' && armKeep < 1) {
+          const moved = w * (1 - armKeep)
+          wMap.set(bi, w * armKeep)
+          const dst = y > chestThresholdY ? chestIdx : spineIdx
+          wMap.set(dst, (wMap.get(dst) || 0) + moved)
+          modified = true
+        }
+      }
+
+      if (modified) {
+        cleanedVerts++
+        const sorted = [...wMap.entries()]
+          .filter(([, w]) => w > 1e-5)
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 4)
+
+        let sum = 0
+        for (let s = 0; s < sorted.length; s++) sum += sorted[s][1]
+
+        if (sum <= 1e-5) {
+          sorted.length = 0
+          sorted.push([y > spineY - 0.09 ? spineIdx : hipsIdx, 1])
+          sum = 1
+        }
+
+        for (let k = 0; k < 4; k++) {
+          if (k < sorted.length) {
+            si.setComponent(i, k, sorted[k][0])
+            sw.setComponent(i, k, sorted[k][1] / sum)
+          } else {
+            si.setComponent(i, k, 0)
+            sw.setComponent(i, k, 0)
+          }
+        }
+      }
+    }
+
+    si.needsUpdate = true
+    sw.needsUpdate = true
+
+    // Detach fused bridge triangles when there are no multi-material groups.
+    if (geo.groups.length === 0) {
+      const idx = geo.index
+      const triCount = Math.floor((idx ? idx.count : pos.count) / 3)
+      totalTriangles += triCount
+
+      const isBridgedEdge = (i, j) => {
+        const g1 = domGroup[i]
+        const g2 = domGroup[j]
+        if (g1 === g2) return false
+        if (!ALLOWED_BONE_GROUPS[g1].has(g2) || !ALLOWED_BONE_GROUPS[g2].has(g1)) {
+          return true
+        }
+        const avgY = (restPosY[i] + restPosY[j]) * 0.5
+        if (
+          avgY < armpitCutY &&
+          ((isArmGroup(g1) && g2 === 'TORSO') || (isArmGroup(g2) && g1 === 'TORSO'))
+        ) {
+          return true
+        }
+        return false
+      }
+
+      const kept = []
+      for (let t = 0; t < triCount; t++) {
+        const a = idx ? idx.getX(t * 3) : t * 3
+        const b = idx ? idx.getX(t * 3 + 1) : t * 3 + 1
+        const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2
+        if (isBridgedEdge(a, b) || isBridgedEdge(b, c) || isBridgedEdge(c, a)) {
+          cutTriangles++
+        } else {
+          kept.push(a, b, c)
+        }
+      }
+
+      geo.setIndex(new THREE.BufferAttribute(new Uint32Array(kept), 1))
+    }
+  })
+
+  return { cleanedVerts, cutTriangles, totalTriangles }
+}
+
 /** Computes world-space minimum Y across all mesh vertices of `root`. */
 function computeVertexMinY(root) {
   root.updateMatrixWorld(true)
@@ -952,14 +1200,24 @@ export function loadPlayerCharacter(scene, playerRoot) {
     ([model, ...clips]) => {
       model.name = 'PlayerModel'
       model.scale.setScalar(CONFIG.character.playerScale)
+      model.updateMatrixWorld(true)
+
+      // Fix contaminated cross-limb weights and welded bridge triangles from
+      // the A-pose auto-rig so arms/hips don't tear into spikes while jumping.
+      const sanitizeStats = sanitizePlayerMesh(model)
+      console.log(
+        `[player] sanitized ${sanitizeStats.cleanedVerts} verts, detached ${sanitizeStats.cutTriangles}/${sanitizeStats.totalTriangles} bridge tris`,
+      )
 
       model.traverse((child) => {
         if (child.isMesh || child.isSkinnedMesh) {
           child.castShadow = true
           child.receiveShadow = true
           child.frustumCulled = false
-          if (child.material) {
-            child.material.side = THREE.FrontSide
+          if (Array.isArray(child.material)) {
+            for (const m of child.material) m.side = THREE.DoubleSide
+          } else if (child.material) {
+            child.material.side = THREE.DoubleSide
           }
         }
       })
