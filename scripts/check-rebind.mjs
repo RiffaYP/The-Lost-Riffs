@@ -138,12 +138,14 @@ for (const [key, file] of CLIPS) {
   tgtRoot.scale.setScalar(0.01)
   tgtRoot.updateMatrixWorld(true)
   const sanitizeStats = sanitizePlayerMesh(tgtRoot)
-  if (sanitizeStats.totalTriangles > 0) {
-    assert(
-      sanitizeStats.cutTriangles / sanitizeStats.totalTriangles < 0.03,
-      `[${key}] sanitizePlayerMesh cut too many triangles: ${sanitizeStats.cutTriangles}/${sanitizeStats.totalTriangles}`,
-    )
-  }
+  assert(
+    sanitizeStats.cutTriangles === 0,
+    `[${key}] sanitizePlayerMesh must not cut triangles, got ${sanitizeStats.cutTriangles}`,
+  )
+  assert(
+    sanitizeStats.reassignedKeys > 100 && sanitizeStats.reassignedKeys < 1500,
+    `[${key}] unexpected reassignedKeys count: ${sanitizeStats.reassignedKeys}`,
+  )
   const tgtBones = collectBoneMap(tgtRoot)
 
   const retargeted = retargetClipWorld(
@@ -248,8 +250,8 @@ for (const [key, file] of CLIPS) {
   assert(maxArmErr < 15, `[${key}] arm angular error too high: ${maxArmErr.toFixed(1)}deg`)
   assert(maxLegErr < 35, `[${key}] leg angular error too high: ${maxLegErr.toFixed(1)}deg`)
 
-  // 5. Verify posed mesh edge stretch stays bounded on idle and jump.
-  if (key === 'idle' || key === 'jump') {
+  // 5. Verify posed mesh edge stretch across ALL triangles on idle, walk, jump.
+  if (key === 'idle' || key === 'walk' || key === 'jump') {
     let skinnedMesh = null
     tgtRoot.traverse((o) => {
       if (!skinnedMesh && o.isSkinnedMesh) skinnedMesh = o
@@ -259,7 +261,7 @@ for (const [key, file] of CLIPS) {
     const geo = skinnedMesh.geometry
     const pos = geo.attributes.position
     const idx = geo.index
-    assert(!!idx, `[${key}] expected indexed geometry after sanitizePlayerMesh`)
+    const triCount = Math.floor((idx ? idx.count : pos.count) / 3)
 
     // Capture rest positions once from a fresh un-animated clone.
     const restRoot = parseFbx('male_character_rigged.fbx')
@@ -277,7 +279,8 @@ for (const [key, file] of CLIPS) {
         .applyMatrix4(restMesh.matrixWorld)
     }
 
-    const sampleFracs = key === 'idle' ? [0, 0.5] : [0.25, 0.4, 0.55, 0.75]
+    const sampleFracs =
+      key === 'idle' ? [0, 0.5] : key === 'walk' ? [0.1, 0.35, 0.6, 0.85] : [0.25, 0.4, 0.55, 0.75]
     let maxStretch = 0
     for (const frac of sampleFracs) {
       tgtMixer.setTime(srcClip.duration * frac)
@@ -292,11 +295,10 @@ for (const [key, file] of CLIPS) {
         posedVerts[i] = tmpV.clone()
       }
 
-      const triCount = idx.count / 3
       for (let t = 0; t < triCount; t++) {
-        const a = idx.getX(t * 3)
-        const b = idx.getX(t * 3 + 1)
-        const c = idx.getX(t * 3 + 2)
+        const a = idx ? idx.getX(t * 3) : t * 3
+        const b = idx ? idx.getX(t * 3 + 1) : t * 3 + 1
+        const c = idx ? idx.getX(t * 3 + 2) : t * 3 + 2
         const pairs = [[a, b], [b, c], [c, a]]
         for (let p = 0; p < 3; p++) {
           const u = pairs[p][0]
@@ -310,9 +312,9 @@ for (const [key, file] of CLIPS) {
     }
 
     console.log(
-      `  mesh check [${key}]: cut=${sanitizeStats.cutTriangles}/${sanitizeStats.totalTriangles} tris (${((sanitizeStats.cutTriangles / sanitizeStats.totalTriangles) * 100).toFixed(2)}%) cleanedVerts=${sanitizeStats.cleanedVerts} maxStretch=+${maxStretch.toFixed(3)}m`,
+      `  mesh check [${key}]: tris=${triCount} cut=${sanitizeStats.cutTriangles} reassigned=${sanitizeStats.reassignedKeys} maxStretch=+${maxStretch.toFixed(3)}m`,
     )
-    const limit = key === 'idle' ? 0.08 : 0.25
+    const limit = key === 'idle' ? 0.08 : key === 'walk' ? 0.18 : 0.25
     assert(
       maxStretch < limit,
       `[${key}] mesh edge stretch too large: +${maxStretch.toFixed(3)}m (limit ${limit}m)`,
